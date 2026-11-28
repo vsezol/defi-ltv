@@ -1,32 +1,17 @@
 import { logger } from "./logger.js";
 
 const DEFILLAMA_CHAINS = "https://api.llama.fi/v2/chains";
-// Uniswap's own GraphQL gateway (powers app.uniswap.org). No key needed, but it
-// requires the app Origin header. Provides v3 AND v4 pools with real volume.
-const UNISWAP_GQL = "https://interface.gateway.uniswap.org/v1/graphql";
-const UNISWAP_HEADERS = {
-  "content-type": "application/json",
-  accept: "application/json",
-  Origin: "https://app.uniswap.org"
-};
+const DEFILLAMA_POOLS = "https://yields.llama.fi/pools";
 
 const TOP_CHAINS = 5;
 const MIN_TVL_USD = 100_000;
 const DISPLAY_LIMIT = 10;
-const POOLS_PER_QUERY = 100; // API max per request
-const DYNAMIC_FEE_FLAG = 0x800000; // v4 dynamic-fee sentinel
 
-// DefiLlama chain name -> { uni: Uniswap Chain enum, slug: explore-URL slug }.
-const CHAIN_MAP = {
-  Ethereum: { uni: "ETHEREUM", slug: "ethereum" },
-  BSC: { uni: "BNB", slug: "bnb" },
-  Base: { uni: "BASE", slug: "base" },
-  Arbitrum: { uni: "ARBITRUM", slug: "arbitrum" },
-  Polygon: { uni: "POLYGON", slug: "polygon" },
-  "OP Mainnet": { uni: "OPTIMISM", slug: "optimism" },
-  Avalanche: { uni: "AVALANCHE", slug: "avalanche" },
-  Unichain: { uni: "UNICHAIN", slug: "unichain" }
-};
+// EVM chains Uniswap v3/v4 is deployed on (DefiLlama names; match both /v2/chains
+// and /pools `chain`). Used only to gate the top-5 chain pick and pool filter.
+const UNISWAP_CHAINS = new Set([
+  "Ethereum", "BSC", "Base", "Arbitrum", "Polygon", "OP Mainnet", "Avalanche", "Unichain"
+]);
 
 const BTC_SYMBOLS = new Set(["WBTC", "CBBTC"]);
 const ETH_SYMBOLS = new Set(["WETH", "ETH"]);
@@ -39,37 +24,14 @@ async function fetchJson(url, timeout = 30000) {
   return response.json();
 }
 
-async function uniswapQuery(query) {
-  const response = await fetch(UNISWAP_GQL, {
-    method: "POST",
-    headers: UNISWAP_HEADERS,
-    body: JSON.stringify({ query }),
-    signal: AbortSignal.timeout(20000)
-  });
-  if (!response.ok) throw new Error(`Uniswap API ${response.status}`);
-  const data = await response.json();
-  if (data.errors?.length) throw new Error(data.errors[0].message);
-  return data.data;
-}
-
-function poolsQuery(op, chainEnum) {
-  const idField = op === "topV4Pools" ? "poolId" : "address";
-  return `query { ${op}(chain: ${chainEnum}, first: ${POOLS_PER_QUERY}) {
-    protocolVersion feeTier ${idField}
-    token0 { symbol } token1 { symbol }
-    totalLiquidity { value }
-    volume: cumulativeVolume(duration: MONTH) { value }
-  } }`;
-}
-
-// Top EVM chains by TVL that Uniswap is deployed on (and we can map).
+// Top EVM chains by TVL that Uniswap is deployed on.
 async function getTopEvmChains(exclude) {
   const chains = await fetchJson(DEFILLAMA_CHAINS);
   return chains
-    .filter((c) => Number.isFinite(c.chainId) && Number.isFinite(c.tvl) && CHAIN_MAP[c.name] && !exclude.has(c.name))
+    .filter((c) => Number.isFinite(c.chainId) && Number.isFinite(c.tvl) && UNISWAP_CHAINS.has(c.name) && !exclude.has(c.name))
     .sort((a, b) => b.tvl - a.tvl)
     .slice(0, TOP_CHAINS)
-    .map((c) => ({ name: c.name, tvl: c.tvl, ...CHAIN_MAP[c.name] }));
+    .map((c) => ({ name: c.name, tvl: c.tvl }));
 }
 
 // Only pools pairing a BTC or ETH token WITH a stablecoin qualify.
@@ -80,57 +42,32 @@ function categoryOf(a, b) {
   return null;
 }
 
-function formatFee(feeTier) {
-  if (feeTier === DYNAMIC_FEE_FLAG) return "dynamic";
-  return `${parseFloat((feeTier / 10000).toFixed(4))}%`;
-}
-
-function buildCandidate(pool, chain) {
-  const a = (pool.token0?.symbol || "").toUpperCase();
-  const b = (pool.token1?.symbol || "").toUpperCase();
+// DefiLlama yields pool -> candidate. `poolMeta` is the fee as a human string
+// ("0.3%", "Dynamic fee (hook)"); `volumeUsd1d` is the most-populated volume
+// field, so 30d ≈ vol1d*30 (constant factor — doesn't change the ranking).
+function buildCandidate(pool) {
+  const [a = "", b = ""] = (pool.symbol || "").toUpperCase().split("-");
   const category = categoryOf(a, b);
   if (!category) return null;
 
-  const tvl = pool.totalLiquidity?.value;
-  const vol30d = pool.volume?.value;
-  if (!Number.isFinite(tvl) || tvl <= MIN_TVL_USD || !Number.isFinite(vol30d)) return null;
+  const tvl = pool.tvlUsd;
+  const vol1d = pool.volumeUsd1d;
+  if (!Number.isFinite(tvl) || tvl <= MIN_TVL_USD || !Number.isFinite(vol1d)) return null;
 
-  const version = pool.protocolVersion === "V4" ? "v4" : "v3";
-  const id = version === "v4" ? pool.poolId : pool.address;
-  // Fee percent (feeTier is in pips: 3000 = 0.30%). Dynamic-fee pools have an
-  // unknown rate → 0 (they sort last; can't estimate their fee income).
-  const feePct = pool.feeTier === DYNAMIC_FEE_FLAG ? 0 : pool.feeTier / 10000;
-  // Relative profitability score = (30d volume / TVL) * fee %. Weights capital
-  // efficiency by the fee tier (fee income per unit of pool liquidity). It's an
-  // abstract comparison number, NOT a yield % — the real return depends on how
-  // narrow the LP range is, which we can't know.
-  const score = tvl > 0 ? (vol30d / tvl) * feePct : -1;
+  const vol30d = vol1d * 30;
+  const feePct = parseFloat(pool.poolMeta); // NaN for dynamic-fee hooks -> score 0 (sorts last)
+  const score = tvl > 0 ? (vol30d / tvl) * (Number.isFinite(feePct) ? feePct : 0) : -1;
   return {
-    chain: chain.name,
-    version,
-    feeLabel: formatFee(pool.feeTier),
+    chain: pool.chain,
+    version: pool.project === "uniswap-v4" ? "v4" : "v3",
+    feeLabel: Number.isFinite(feePct) ? `${feePct}%` : "dynamic",
     tvl,
     vol30d,
     symbol: `${a}/${b}`,
     category,
     score,
-    url: id ? `https://app.uniswap.org/explore/pools/${chain.slug}/${id}` : null
+    url: null // DefiLlama pool id is a UUID, not a Uniswap pool address -> no deep link
   };
-}
-
-async function fetchChainCandidates(chain) {
-  try {
-    const [v3, v4] = await Promise.all([
-      uniswapQuery(poolsQuery("topV3Pools", chain.uni)),
-      uniswapQuery(poolsQuery("topV4Pools", chain.uni))
-    ]);
-    return [...(v3.topV3Pools || []), ...(v4.topV4Pools || [])]
-      .map((p) => buildCandidate(p, chain))
-      .filter(Boolean);
-  } catch (error) {
-    logger.warn({ chain: chain.name, error: error.message }, "Uniswap pools fetch failed");
-    return [];
-  }
 }
 
 function topByScore(candidates, category) {
@@ -145,7 +82,12 @@ export async function getTopLpPools(options = {}) {
   const chains = await getTopEvmChains(exclude);
   if (chains.length === 0) throw new Error("No supported EVM chains resolved");
 
-  const candidates = (await Promise.all(chains.map(fetchChainCandidates))).flat();
+  const chainNames = new Set(chains.map((c) => c.name));
+  const { data } = await fetchJson(DEFILLAMA_POOLS);
+  const candidates = data
+    .filter((p) => /^uniswap-v[34]$/.test(p.project) && chainNames.has(p.chain))
+    .map(buildCandidate)
+    .filter(Boolean);
   logger.info({ chains: chains.map((c) => c.name), candidates: candidates.length }, "Top LP scan");
 
   return {
@@ -153,4 +95,15 @@ export async function getTopLpPools(options = {}) {
     btc: topByScore(candidates, "btc"),
     eth: topByScore(candidates, "eth")
   };
+}
+
+// self-check: `node toplp.js` — exits non-zero if lists are empty or mis-ranked.
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const r = await getTopLpPools({ excludeChains: ["Ethereum"] });
+  const sorted = (l) => l.every((c, i) => i === 0 || l[i - 1].score >= c.score);
+  const ok = r.btc.length > 0 && r.eth.length > 0 && sorted(r.btc) && sorted(r.eth);
+  console.log("chains:", r.chains.map((c) => c.name).join(","), "| btc:", r.btc.length, "| eth:", r.eth.length);
+  if (r.btc[0]) console.log("top btc:", r.btc[0].symbol, r.btc[0].chain, r.btc[0].feeLabel, "score", r.btc[0].score.toFixed(2));
+  console.assert(ok, "toplp self-check FAILED");
+  process.exit(ok ? 0 : 1);
 }
