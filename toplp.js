@@ -13,6 +13,12 @@ const UNISWAP_CHAINS = new Set([
   "Ethereum", "BSC", "Base", "Arbitrum", "Polygon", "OP Mainnet", "Avalanche", "Unichain"
 ]);
 
+// DefiLlama chain name -> Uniswap app chain slug (for the add-liquidity deep link).
+const CHAIN_SLUG = {
+  Ethereum: "ethereum", BSC: "bnb", Base: "base", Arbitrum: "arbitrum",
+  Polygon: "polygon", "OP Mainnet": "optimism", Avalanche: "avalanche", Unichain: "unichain"
+};
+
 const BTC_SYMBOLS = new Set(["WBTC", "CBBTC"]);
 const ETH_SYMBOLS = new Set(["WETH", "ETH"]);
 // USDC / USDT and their common bridged/omnichain variants (USDC.e, USDbC, USDT0, ...).
@@ -57,16 +63,26 @@ function buildCandidate(pool) {
   const vol30d = vol1d * 30;
   const feePct = parseFloat(pool.poolMeta); // NaN for dynamic-fee hooks -> score 0 (sorts last)
   const score = tvl > 0 ? (vol30d / tvl) * (Number.isFinite(feePct) ? feePct : 0) : -1;
+
+  const version = pool.project === "uniswap-v4" ? "v4" : "v3";
+  // Deep-link to Uniswap add-liquidity for this pair (DefiLlama has token addresses,
+  // not the pool address, so link by currencies — lands on the right pair+chain).
+  const [t0, t1] = pool.underlyingTokens || [];
+  const slug = CHAIN_SLUG[pool.chain];
+  const url = t0 && t1 && slug
+    ? `https://app.uniswap.org/positions/create/${version}?currencyA=${t0}&currencyB=${t1}&chain=${slug}`
+    : null;
+
   return {
     chain: pool.chain,
-    version: pool.project === "uniswap-v4" ? "v4" : "v3",
+    version,
     feeLabel: Number.isFinite(feePct) ? `${feePct}%` : "dynamic",
     tvl,
     vol30d,
     symbol: `${a}/${b}`,
     category,
     score,
-    url: null // DefiLlama pool id is a UUID, not a Uniswap pool address -> no deep link
+    url
   };
 }
 
